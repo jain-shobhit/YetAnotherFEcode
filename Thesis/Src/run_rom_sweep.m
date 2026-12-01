@@ -6,6 +6,15 @@ function run_rom_sweep(Struct, contact, shock, cfg, run_dir)
 % Sweeps quality factor, penalty multiplier, number of linear modes, method
 % and number of CC modes, and writes one .mat per combination.
 %
+% The contact needs no special case per method. Whatever the basis, the
+% operator in the solved coordinates is
+%
+%       N_run = N * Pc          (and N * Pc * T_CC after interface reduction)
+%
+% with Pc mapping the reduced coordinates to the physical DOFs. Gaps and
+% penalty therefore stay physical, and a scaled basis such as Rubin's needs no
+% rescaling of its own: its scaling already sits inside Pc.
+%
 % See also BUILD_ROM, INTERFACE_REDUCTION, TRANSIENTSOLVERODE,
 % TRANSIENTSOLVERMASSLESS.
 
@@ -13,7 +22,10 @@ function run_rom_sweep(Struct, contact, shock, cfg, run_dir)
     rom_list = rom_list(cellfun(@(m) cfg.run.(m), rom_list) == 1);
     if isempty(rom_list), return; end
 
-    % Methods whose basis can take a secondary interface reduction. 
+    % Methods whose basis keeps the interface as physical coordinates at the
+    % head of the reduced vector, and which can therefore take a secondary
+    % interface reduction. The massless ones are excluded because their M_bb
+    % is zero, so the CC eigenproblem has no mass matrix to work with.
     ir_eligible = {'CB', 'Rubin'};
 
     fprintf('\n=========================================\n');
@@ -23,6 +35,8 @@ function run_rom_sweep(Struct, contact, shock, cfg, run_dir)
     max_phi = max(cfg.array_linModes);
     labels  = fieldnames(contact.Interfaces)';
 
+    % The Guyan interface pencil does not depend on the method or on the
+    % sweep, so it is computed once here rather than inside the loops.
     Kbb_guyan = []; Mbb_guyan = [];
     if cfg.interface_reduction.enabled
         fprintf('Computing the Guyan interface pencil (%d constraint modes)...\n', ...
@@ -44,6 +58,10 @@ function run_rom_sweep(Struct, contact, shock, cfg, run_dir)
             Q_pairs(1, i_Q), Q_pairs(2, i_Q), f_anchor);
         rayleigh = struct('alpha', alpha_ray, 'beta', beta_ray);
 
+        % Rayleigh fixes alpha and beta from two anchors and extrapolates the
+        % rest, so the damping at the highest retained mode is a consequence,
+        % never a choice. Worth printing before reading any convergence plot,
+        % because it affects every method equally.
         w_hi = 2*pi * Struct.frequencies(max_phi);
         z_hi = 0.5*(alpha_ray/w_hi + beta_ray*w_hi);
         fprintf('  zeta(mode %d, %.4g Hz) = %.4f | requested zeta at the anchors = %.4f, %.4f\n', ...
@@ -62,7 +80,9 @@ function run_rom_sweep(Struct, contact, shock, cfg, run_dir)
                 for im = 1:numel(rom_list)
                     model = rom_list{im};
 
-                    % The massless models use exact set-valued contact. They run at the first value only.
+                    % The massless models use exact set-valued contact, so the
+                    % penalty does not apply to them and the k_mult loop would
+                    % be degenerate. They run at the first value only.
                     is_massless = any(strcmp(model, {'MCB', 'MN'}));
                     if is_massless && k_mult ~= cfg.array_k_mult(1), continue; end
 
@@ -74,11 +94,16 @@ function run_rom_sweep(Struct, contact, shock, cfg, run_dir)
                         contact, k_contact, rayleigh);
                     offline_base = toc(tic_offline);
 
-                    % Spatial part of the forcing projected once.
+                    % Spatial part of the forcing projected once: the time
+                    % dependence is a scalar, so there is no need to redo this
+                    % product at every ODE function evaluation.
                     F_r_full = Pc' * shock.F_spatial;
 
                     % n_cc = 0 is the baseline without interface reduction,
-                    % always run so the comparison term is present.
+                    % run so the comparison term is present - unless the
+                    % caller already has it and only wants the reduced
+                    % models (cfg.interface_reduction.skip_baseline): at
+                    % large phi and small h the baseline alone is hours.
                     if cfg.interface_reduction.enabled && any(strcmp(model, ir_eligible))
                         cc_list = [0, cfg.array_ccModes];
                         if isfield(cfg.interface_reduction, 'skip_baseline') && ...
@@ -99,27 +124,51 @@ function run_rom_sweep(Struct, contact, shock, cfg, run_dir)
                         z0       = zeros(size(ir.K, 1), 1);
                         F_handle = @(t) ir.F * shock.profile(t);
 
+                        % Contact operator and compliance of the reduced model:
+                        % fixed for the whole run, so part of the offline phase.
+                        if ~is_massless
+                            tic_op = tic;
+                            [N_run, Scomp] = reduced_contact_operator(contact.N, ...
+                                Pc, rom, n_cc, ir.info);
+                            ir.offline = ir.offline + toc(tic_op);
+                        end
+
                         tic;
                         cf = [];
                         if is_massless
                             [t, q_rom, lambda, info] = integrate_massless( ...
                                 ir, rom, contact, Pc, z0, F_handle, cfg);
                         else
-                            [t, q_rom, cf] = integrate_penalty(ir, rom, contact, ...
-                                Pc, n_cc, z0, F_handle, shock, cfg, k_contact);
+                            [t, q_rom, cf] = integrate_penalty(ir, N_run, Scomp, ...
+                                contact, z0, F_handle, shock, cfg, k_contact);
                             lambda = []; info = [];
                         end
                         cpu_time = toc;
 
-                        % Back through T_CC first and only then through Pc:
-                        % applying blkdiag(Phi_CC, I) to the time history is
-                        % far cheaper than forming Pc*T_CC.
+                        % Back through the interface transformation first and
+                        % only then through Pc: applying T (a few hundred rows)
+                        % to the time history is far cheaper than forming Pc*T.
+                        % T comes from the reduction rather than being rebuilt
+                        % as blkdiag(Phi_CC, I) here, because the refined basis
+                        % is NOT block diagonal - it couples the interface to
+                        % the substructure modes.
                         if n_cc == 0
                             q_full = q_rom;
                         else
                             q_full = ir.info.T * q_rom;
                         end
                         u_rom = Pc * q_full;
+                        % With the static correction, add the deflection of the
+                        % truncated CC modes under the contact force: without it
+                        % the saved contact nodes sit p_ROM inside the wall
+                        % instead of f/k, and the transients look wrong.
+                        sc_on = n_cc > 0 && isstruct(ir.info) && isfield(ir.info, 'R_res') && ...
+                                ~isempty(ir.info.R_res) && ~isempty(cf);
+                        if sc_on
+                            u_rom = u_rom + sc_displacement(Pc, rom.n_bnd, contact.N, ...
+                                ir.info.R_res, cf, t);
+                            ir.info.sc_displacement = true;
+                        end
                         y_contact = extract_contact_response(Struct, ...
                             contact.Interfaces, labels, u_rom);
                         % The force from the solver, not k*(normal - gap): with
@@ -231,36 +280,11 @@ function ir = apply_interface_reduction(Mr, Kr, Cr, F_r_full, rom, model, ...
 end
 
 % =====================================================================
-function [t, q, cf] = integrate_penalty(ir, rom, contact, Pc, n_cc, z0, ...
+function [t, q, cf] = integrate_penalty(ir, N_run, Scomp, contact, z0, ...
                                         F_handle, shock, cfg, k_contact)
 %INTEGRATE_PENALTY Penalty contact with ode15s, one path for every method.
+% N_run and Scomp come from reduced_contact_operator, built before the timer.
 
-    N_run = contact.N * Pc;
-
-    % Compliance of the interface content removed by the truncation, mapped onto
-    % the contact constraints: one row and column per constraint. Only the CMS
-    % models have an interface partition (MT and MC carry no n_bnd), and only
-    % they can be interface-reduced, so everything below is gated on n_cc.
-    Scomp = [];
-    if n_cc > 0
-        % Operator mapping the ROM's INTERFACE coordinates onto the constraints,
-        % captured before the CC reduction is applied to it. It is the right map
-        % for the compliance: R_res comes out of the interface pencil, so it
-        % lives in the ROM's interface coordinates, which for a scaled basis
-        % such as Rubin's are NOT the physical ones. Using the physical contact
-        % operator here silently produced a compliance twelve orders of
-        % magnitude too small.
-        Nb_rom = N_run(:, 1:rom.n_bnd);
-
-        % Right-multiplication by the interface transformation. Taken from the
-        % reduction rather than assumed block diagonal: after refinement it is
-        % not, so N_run(:,1:n_bnd)*Phi_CC would drop the coupling block.
-        N_run = N_run * ir.info.T;
-
-        if isfield(ir.info, 'R_res') && ~isempty(ir.info.R_res)
-            Scomp = compliance_on_constraints(Nb_rom, ir.info.R_res);
-        end
-    end
     contact_solve('reset');
 
     % Same integrator as the FOM, from the same cfg field. Deliberately not a
@@ -285,6 +309,8 @@ function [t, q, cf] = integrate_penalty(ir, rom, contact, Pc, n_cc, z0, ...
                 'RelTol',          cfg.RelTol, ...
                 'OutputTimes',     shock.t_out);
         case {'newmark', 'genalpha'}
+            h_int = cfg.dt;
+            if isfield(cfg,'h_int') && ~isempty(cfg.h_int), h_int = cfg.h_int; end
             rho = 0.7;
             if isfield(cfg,'rho_inf') && ~isempty(cfg.rho_inf), rho = cfg.rho_inf; end
             al = 0;
@@ -301,14 +327,20 @@ function [t, q, cf] = integrate_penalty(ir, rom, contact, Pc, n_cc, z0, ...
                 'Scheme',          integ, ...
                 'RhoInf',          rho, ...
                 'Alpha',           al, ...
+                'TimeStep',        h_int, ...
                 'RelTol',          newton_tol(cfg), ...
-                'ForceStride',     force_stride(cfg, cfg.dt), ...
+                'ForceStride',     force_stride(cfg, h_int), ...
                 'OutputTimes',     shock.t_out);
         otherwise
             error('ROMSWEEP:BadIntegrator', ...
                 'cfg.integrator must be ''ode15s'', ''newmark'' or ''genalpha''.');
     end
 
+    % How hard was the active set to find? Only meaningful with the compliance
+    % on, since the plain penalty law never iterates. A mean near 1 says the
+    % set guessed from p_ROM was already consistent almost every time; budget
+    % hits would mean the complementarity problem is not being solved, which
+    % the P-matrix property of diag(1/k)+S rules out unless S lost definiteness.
     if ~isempty(Scomp)
         s = contact_solve('stats');
         if s.calls_contact > 0
@@ -327,37 +359,43 @@ function [t, q, cf] = integrate_penalty(ir, rom, contact, Pc, n_cc, z0, ...
 end
 
 % =====================================================================
-function S = compliance_on_constraints(Nb, R)
-%COMPLIANCE_ON_CONSTRAINTS S = Nb*R*Nb', without the products when Nb is diagonal-like.
-%
-% On every contact model so far each constraint reads ONE interface coordinate:
-% N(:, dofs) is a signed permutation, and N*Pc(:, 1:n_bnd) keeps one entry per
-% row - unit for CB, 1/d_i for the scaled Rubin basis. Then
-%
-%       S(i,j) = s_i * R(p_i, p_j) * s_j
-%
-% which is a gather instead of two dense n^3 products: 0.4 s against 21 s at the
-% fine mesh interface (n_c = 11240), and the same bits when the pattern is
-% exact (verified). Rubin's Pc carries inv(T1_bb)*T1_bb, i.e. the identity up to
-% roundoff, so its off-pattern entries are rounding noise of order 1e-16; they
-% are dropped below a relative 1e-10 and the general product is used whenever
-% anything larger is found.
-    TOL = 1e-10;
-    [n_c, n_b] = size(Nb);
-    [top2, idx] = maxk(abs(Nb), 2, 2);           % [n_c x 2], largest two per row
-    p = idx(:, 1);
-    s = full(Nb(sub2ind([n_c n_b], (1:n_c)', p)));
-    off = top2(:, min(2, n_b));
-    if n_b > 1 && any(off > TOL * abs(s))
-        fprintf('  [SC] contact operator is not one entry per row (max off/diag %.1e): dense product\n', ...
-            max(off ./ abs(s)));
-        S = full(Nb * R * Nb');
-    else
-        S = s .* R(p, p) .* s.';
-    end
-    S = (S + S') / 2;
-end
+function [t, q, lambda, info] = integrate_massless(ir, rom, contact, Pc, ...
+                                                   z0, F_handle, cfg)
+%INTEGRATE_MASSLESS Exact set-valued contact (Monjaraz-Tec et al. 2022).
+% Solver convention: g = g0 + W'*q_b, contact when g <= 0. The penetration of
+% the operator is the opposite of that gap, hence W = -N_b' and g0 = gaps.
 
+    n_bnd = rom.n_bnd;
+    if n_bnd ~= numel(contact.gaps)
+        error('ROMSWEEP:BndMismatch', ...
+            'n_bnd = %d but there are %d contact constraints.', ...
+            n_bnd, numel(contact.gaps));
+    end
+
+    % This scheme solves the contact on the static boundary partition alone,
+    % so the operator must not reach the modal coordinates.
+    N_rom = contact.N * Pc;
+    reach = norm(full(N_rom(:, n_bnd+1:end)), 'fro');
+    if reach > 1e-8 * norm(full(N_rom(:, 1:n_bnd)), 'fro')
+        error('ROMSWEEP:ContactOnModal', ...
+            ['The contact operator reaches the modal block (||.|| = %.3e). ' ...
+             'The massless formulation requires the contact to act on the ' ...
+             'boundary partition only.'], reach);
+    end
+    W = -N_rom(:, 1:n_bnd)';
+
+    solver = TransientSolverMassless(ir.M, ir.K, ir.C, n_bnd, W, contact.gaps);
+    [t, q, lambda, info] = solver.solve(cfg.tmax, cfg.dt, z0, z0, F_handle);
+
+    % The massless solver integrates at fixed dt and knows nothing about
+    % OutputTimes, so its output is brought onto the common grid. Since that
+    % grid has a step of output_stride*dt, its instants are an EXACT subset of
+    % the solver grid: sampling introduces no interpolation.
+    idx    = 1 : cfg.output_stride : numel(t);
+    t      = t(idx);
+    q      = q(:, idx);
+    lambda = lambda(:, idx);
+end
 
 % =====================================================================
 function save_rom_result(run_dir, contact, model, ir, phi, n_cc, Q, k_mult, ...
@@ -421,7 +459,11 @@ end
 % =====================================================================
 function tag = tag_integrator(tag, cfg)
 %TAG_INTEGRATOR Append the integrator to a model tag.
-
+% The integrator is part of the model, exactly as the static correction is:
+% two sweeps differing only by it would otherwise write the same files, and
+% the second would silently overwrite the first. ode15s adds nothing, so every
+% existing folder keeps its names. Letters only, because that is what the
+% method parser of the post-processing accepts.
     if isfield(cfg, 'integrator') && ~isempty(cfg.integrator)
         switch lower(cfg.integrator)
             case 'genalpha', tag = [tag 'GA'];

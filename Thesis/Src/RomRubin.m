@@ -10,6 +10,7 @@ classdef RomRubin < handle
         Structure, P, Pc, numModes, contactDofs, n_bnd
         scaleD                % Per-column scaling factors
         applyScaling = true   % Flag, kept for A/B comparison
+        reportConditioning = true   % Print cond(Mr), cond(Kr): slow at large n_bnd
     end
 
     methods
@@ -30,22 +31,43 @@ classdef RomRubin < handle
 
             fprintf('\n--- Building Classic Rubin ROM Base (CMS) ---\n');
 
-            [Phi_k, D] = eigs(Kc, Mc, obj.numModes, 'smallestabs');
-            [~, sort_idx] = sort(diag(D));
-            Phi_k = Phi_k(:, sort_idx);
-            D = D(sort_idx, sort_idx);
-            omega2 = diag(D);
+            % Modes and attachment modes come from the basis cache when the
+            % structure carries one (basis_cache): same arithmetic, done once.
+            c = [];
+            if isprop(obj.Structure, 'basis_cache'), c = obj.Structure.basis_cache; end
 
-            for i = 1:size(Phi_k,2)
-                Phi_k(:,i) = Phi_k(:,i) / sqrt(Phi_k(:,i)' * Mc * Phi_k(:,i));
+            if ~isempty(c) && size(c.Phi, 1) == n_dofs_c && size(c.Phi, 2) >= obj.numModes
+                Phi_k  = c.Phi(:, 1:obj.numModes);
+                omega2 = c.omega2(1:obj.numModes);
+                fprintf('  %d modes from the basis cache\n', obj.numModes);
+            else
+                [Phi_k, D] = eigs(Kc, Mc, obj.numModes, 'smallestabs');
+                [~, sort_idx] = sort(diag(D));
+                Phi_k = Phi_k(:, sort_idx);
+                D = D(sort_idx, sort_idx);
+                omega2 = diag(D);
+
+                for i = 1:size(Phi_k,2)
+                    Phi_k(:,i) = Phi_k(:,i) / sqrt(Phi_k(:,i)' * Mc * Phi_k(:,i));
+                end
             end
 
             % Direct sparse assignment for all aggregated interface DOFs
             F_int = sparse(obj.contactDofs, 1:obj.n_bnd, 1, n_dofs_c, obj.n_bnd);
 
             % Residual attachment modes: full flexibility minus the part
-            % already spanned by the retained modes
-            Psi_a = Kc \ F_int;
+            % already spanned by the retained modes. Psi_a does not depend on
+            % the retained modes, so the cache serves every phi. It is read
+            % from disk here rather than kept in memory: on the fine mesh it is
+            % 10 GB, and it is only needed while the basis is built.
+            if ~isempty(c) && isequal(c.contact_dofs, obj.contactDofs)
+                t_load = tic;
+                S = load(c.file, 'Psi_a');
+                Psi_a = S.Psi_a;  clear S
+                fprintf('  Psi_a from the basis cache (%.0f s)\n', toc(t_load));
+            else
+                Psi_a = Kc \ F_int;
+            end
             modal_participation = Phi_k' * F_int;
             Lambda_inv = diag(1 ./ omega2);
             Psi_c = Phi_k * (Lambda_inv * modal_participation);
@@ -84,10 +106,12 @@ classdef RomRubin < handle
                 obj.scaleD = ones(size(obj.Pc,2), 1);
             end
 
-            Mr_dbg = full(obj.Pc' * Mc * obj.Pc);
-            fprintf('  spread d = %.2e | cond(Mr) = %.3e | cond(Kr) = %.3e\n', ...
-                max(obj.scaleD)/min(obj.scaleD), cond(Mr_dbg), ...
-                cond(full(obj.Pc' * Kc * obj.Pc)));
+            if obj.reportConditioning
+                Mr_dbg = full(obj.Pc' * Mc * obj.Pc);
+                fprintf('  spread d = %.2e | cond(Mr) = %.3e | cond(Kr) = %.3e\n', ...
+                    max(obj.scaleD)/min(obj.scaleD), cond(Mr_dbg), ...
+                    cond(full(obj.Pc' * Kc * obj.Pc)));
+            end
 
             obj.P = obj.Structure.AssemblyObj.unconstrain_vector(obj.Pc);
             fprintf('--- Rubin ROM Build Complete ---\n');

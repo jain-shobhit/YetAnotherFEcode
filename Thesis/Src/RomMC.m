@@ -45,12 +45,21 @@ classdef RomMC < handle
             fprintf('\n--- Building Multi-Vector Milman-Chu ROM Base ---\n');
             fprintf('Extracting %d linear modes...\n', obj.numModes);
             
-            [Phi_c, D] = eigs(Kc, Mc, obj.numModes, 'smallestabs');
-            [~, sort_idx] = sort(diag(D));
-            Phi_c = Phi_c(:, sort_idx);
-            
-            for i = 1:size(Phi_c,2)
-                Phi_c(:,i) = Phi_c(:,i) / sqrt(Phi_c(:,i)' * Mc * Phi_c(:,i));
+            c = [];
+            if isprop(obj.DummyStruct, 'basis_cache'), c = obj.DummyStruct.basis_cache; end
+            if ~isempty(c) && size(c.Phi, 1) == n_dofs_c && size(c.Phi, 2) >= obj.numModes
+                % Same eigs call, sort and mass normalisation as below, done
+                % once in basis_cache.
+                Phi_c = c.Phi(:, 1:obj.numModes);
+                fprintf('  %d modes from the basis cache\n', obj.numModes);
+            else
+                [Phi_c, D] = eigs(Kc, Mc, obj.numModes, 'smallestabs');
+                [~, sort_idx] = sort(diag(D));
+                Phi_c = Phi_c(:, sort_idx);
+
+                for i = 1:size(Phi_c,2)
+                    Phi_c(:,i) = Phi_c(:,i) / sqrt(Phi_c(:,i)' * Mc * Phi_c(:,i));
+                end
             end
             
             if obj.include_MC

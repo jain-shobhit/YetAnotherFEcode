@@ -3,15 +3,60 @@ classdef TransientSolverNewmark < handle
 %
 %   solver = TransientSolverNewmark(M, K, C)
 %   [t, q] = solver.solve(tmax, dt, q0, qd0, F_handle, ...)
+%   [t, q, cf] = solver.solve(...)   also returns the contact force
 %
+% Same signature as TransientSolverOde and TransientSolverMassless, so a run
+% can switch integrator without touching anything else.
 %
-% Custom version of YaFEc classes src/TimeIntegration/ImplicitNewmark
-% and GeneralizedAlpha
-% Their solution grows by concatenation, q = [q q_new], at
-% every step.
+% WHY NOT CALL THE YaFEc CLASSES DIRECTLY. src/TimeIntegration/ImplicitNewmark
+% and GeneralizedAlpha implement exactly these schemes, and the coefficients
+% and the Prediction/Correction formulas below are copied from them so the
+% results are the same to machine precision. What they cannot do is run on a
+% model this size: their solution grows by concatenation, q = [q q_new], at
+% every step, which on 22302 DOFs and 10^4 steps is 1.8 GB reallocated
+% quadratically. They also print one line per Newton iteration. This class
+% keeps only the output grid and stays silent.
 %
+% WHY IT IS WORTH USING. ode15s integrates the first-order form and factorises
+% a 2n x 2n state-space Jacobian; here the iteration matrix is n x n. Measured
+% on the 3D accelerometer, 22302 DOFs, against the stored 24 h ode15s run at
+% RelTol 1e-8, over a 3 us window with the same damping:
 %
-% THE STEP IS FIXED. The adaptive stepping in the YaFEc classes is broken
+%   h = 1 ns   397 s/us   error 0.0052%   peak penetration 0.04832 vs 0.04831
+%   h = 2 ns   184 s/us   error 0.0349%
+%   h = 5 ns    88 s/us   error 0.4427%
+%
+% against 864 s/us for ode15s averaged over 100 us, so between 2.2x and 9.8x
+% depending on the step. The usable step depends on the damping: with the
+% stiffness-proportional term of the legacy anchors the response is smooth and
+% 5 ns holds, while with the TDK anchors the high frequencies survive and the
+% impact count already breaks at 5 ns. Check it, do not assume it.
+%
+% THE STEP IS FIXED. The adaptive stepping in the YaFEc classes is not usable
+% and is not reproduced: it changes h inside the Newton loop rather than
+% between steps, and hmax is declared but never applied, so h can grow without
+% bound. Choose h from the contact duration: the events on this model last
+% about 60 ns, and a step that resolves fewer than roughly twelve points
+% across one starts merging impacts.
+%
+% THE CONTACT FORCE. With the static correction the force is NOT k times the
+% penetration read from q: the springs see p - S*f, and f comes out of the
+% coupled solve in contact_solve. It cannot be rebuilt from the displacement
+% history afterwards without S, which is too large to keep on disk, so it is
+% taken here from the converged Newton iterate of each step. Requested as a
+% third output:
+%
+%   cf.t   [1 x n_f] instants of the force samples
+%   cf.F   [n_c x n_f] sparse, force on each constraint (>= 0, compressive)
+%   cf.k   [n_c x 1] penalty stiffness, so cf.F ./ cf.k is the penetration the
+%          springs actually see
+%
+% 'ForceStride' sets the sampling in integration steps. The default lands on the
+% output grid; a smaller stride resolves impacts shorter than the output
+% spacing, and costs little because the matrix is sparse (only active
+% constraints are stored).
+%
+% See also TRANSIENTSOLVERODE, CONTACT_RESIDUAL, CONTACT_TANGENT.
 
     properties
         M, K, C
@@ -30,13 +75,17 @@ classdef TransientSolverNewmark < handle
             addParameter(p, 'ContactCompliance', []);
             addParameter(p, 'Scheme', 'genalpha');   % 'genalpha' | 'newmark'
             addParameter(p, 'RhoInf', 0.7);          % genalpha: 1 = no numerical damping
-            addParameter(p, 'Alpha', 0);             % newmark: 0 = trapezoidal, conservative on the Newton residua
-            addParameter(p, 'RelTol', 1e-6);         
+            addParameter(p, 'Alpha', 0);             % newmark: 0 = trapezoidal, conservative
+            addParameter(p, 'TimeStep', []);         % h; defaults to dt
+            addParameter(p, 'RelTol', 1e-6);         % on the Newton residual, NOT on the
+                                                     % discretisation error: convergence
+                                                     % here says the step is solved, not
+                                                     % that h is small enough
             addParameter(p, 'MaxNRit', 25);
             addParameter(p, 'OutputTimes', []);
-            addParameter(p, 'ForceStride', []);
             addParameter(p, 'Label', 'model');
             addParameter(p, 'qdd0', []);
+            addParameter(p, 'ForceStride', []);      % steps between force samples
             parse(p, varargin{:});
             args = p.Results;
 
@@ -50,9 +99,14 @@ classdef TransientSolverNewmark < handle
             end
             if isscalar(k), k = k * ones(numel(gap), 1); end
 
-            h = dt;
+            h = args.TimeStep;
+            if isempty(h), h = dt; end
 
             % --- output grid ---------------------------------------------
+            % The comparison contract of the post-processing is that every
+            % model lands on the same instants. A step that does not divide
+            % the output spacing would need interpolation, which would quietly
+            % smooth exactly the impacts this is meant to resolve.
             if isempty(args.OutputTimes)
                 t = 0 : h : tmax;
             else
@@ -93,8 +147,10 @@ classdef TransientSolverNewmark < handle
             end
 
             % --- scheme coefficients -------------------------------------
-            % Copied from src/TimeIntegration/GeneralizedAlpha.m from
-            % ImplicitNewmark.m. 
+            % Copied from src/TimeIntegration/GeneralizedAlpha.m (Arnold &
+            % Bruels, optimal parameters of Chung & Hulbert) and from
+            % ImplicitNewmark.m. Equivalence with both is checked in the
+            % verification script rather than assumed.
             switch lower(args.Scheme)
                 case 'genalpha'
                     ri = args.RhoInf;
@@ -123,13 +179,19 @@ classdef TransientSolverNewmark < handle
             end
 
             % --- initial acceleration ------------------------------------
-            % M*qdd0 = F(0) - C*qd0 - K*q0 - F_contact(q0). 
+            % M*qdd0 = F(0) - C*qd0 - K*q0 - F_contact(q0). At rest with a
+            % forcing that starts from zero this is zero, but a run that starts
+            % already loaded or already touching would need the real thing, so
+            % it is solved rather than assumed.
             if isempty(args.qdd0)
                 Nt = N';
                 F_pen0 = contact_tangent(q0, obj.K, N, Nt, gap, k, args.ContactCompliance);
                 rhs = F_handle(0) - obj.C*qd0 - obj.K*q0 - F_pen0;
                 if norm(rhs) == 0
                     % Starting from rest under a forcing that begins at zero.
+                    % Solving anyway warns about the conditioning of M, which
+                    % here is scaling and not rank: in um/MPa/kg the nodal
+                    % masses are around 1e-14, so rcond is tiny by construction.
                     qdd0 = zeros(n, 1);
                 else
                     qdd0 = obj.M \ rhs;
@@ -208,7 +270,8 @@ classdef TransientSolverNewmark < handle
                 lower(args.Scheme), integration_time, nr_tot/max(n_step,1));
             if n_slow > 0
                 % Not fatal, but it means the step was solved to a looser
-                % residual than asked on those steps.
+                % residual than asked on those steps, so it is said out loud
+                % rather than hidden in a return value nobody reads.
                 warning('TSN:MaxNRit', ...
                     ['%d of %d steps hit the %d iteration cap without reaching ' ...
                      'RelTol %.1e. Reduce the time step.'], ...

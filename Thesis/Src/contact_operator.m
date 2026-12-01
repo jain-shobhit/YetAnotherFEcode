@@ -4,25 +4,43 @@ function [N, g, info] = contact_operator(Struct, ifaces)
 %   [N, g, info] = CONTACT_OPERATOR(Struct, ifaces)
 %
 % Every contact node contributes one unilateral constraint, written as one row
-% of N.
+% of N. With u the displacement vector in the constrained numbering,
 %
 %       p = N*u - g                                              (penetration)
 %
-% is positive where the node has crossed its wall
+% is positive where the node has crossed its wall, and the penalty force and
+% its Jacobian follow from the same operator:
 %
-% Reduced models: N*Pc is.
+%       f = N(a,:)' * (k(a) .* p(a))        a = active rows, p(a) > 0
+%       J = N(a,:)' * diag(k(a)) * N(a,:)
+%
+% Because the direction of the wall is carried by the row of N, the gap is a
+% plain distance and is always positive. This replaces the earlier convention,
+% where the gap was signed and its sign told which side the wall was on: that
+% convention could only describe walls normal to a coordinate axis, and it
+% needed the activation test sign(gap)*(u-gap) > 0 to undo the sign.
+%
+% Reduced models use the same operator. If u = Pc*q maps reduced coordinates to
+% physical DOFs, then N*Pc is the operator in reduced coordinates and every
+% formula above holds unchanged.
 %
 % INTERFACE SPECIFICATION
 %   ifaces is a struct array, one entry per wall, with fields:
 %
-%     set      name of the node set of the contacting surface.
-%     normal   [1 x n_dim] direction along which penetration is measured.
+%     set      name of the node set of the contacting surface, as known to
+%              Struct (from the mesh file or from a geometric selector).
+%     normal   [1 x n_dim] direction along which penetration is measured,
+%              pointing from the body towards the wall. Normalized internally.
 %     gap      distance from the undeformed node to the wall, measured along
 %              normal. Scalar (same for every node) or [n_nodes x 1].
-%     plane    ALTERNATIVE to gap, for a wall that is NOT parallel to the
+%              Use this when the wall is parallel to the contacting surface.
+%     plane    alternative to gap, for a wall that is NOT parallel to the
 %              surface: struct('point', p0) with p0 a point of the wall plane.
 %              The gap is then computed node by node,
 %                   g_i = normal * (p0 - x_i)',
+%              so it varies along the surface exactly as the two planes
+%              diverge. This is the general case; a scalar gap is the
+%              particular case of parallel planes.
 %     dofs     'normal' (default) keeps one DOF per node, the one along the
 %              normal, and requires the normal to be aligned with a DOF of the
 %              node: an axis, or any direction once local contact frames are
@@ -30,13 +48,24 @@ function [N, g, info] = contact_operator(Struct, ifaces)
 %              an oblique wall with one DOF per node.
 %              'all' keeps every DOF of the node, which is what an oblique
 %              normal needs, since the contact force then has components on
-%              all of them.
+%              all of them. This choice only affects the interface partition
+%              returned in info.bnd_dofs, not N itself.
+%
+%   A legacy cell array {label, direction, signed_gap; ...} is also accepted
+%   and converted, so that configurations written for the signed-gap
+%   convention keep working.
 %
 % OUTPUT
 %   N      [n_c x n_free] sparse contact operator, one row per contact node
 %   g      [n_c x 1] positive gaps
-%   info
-
+%   info   .nodes      {1 x n_iface} node IDs actually retained per interface
+%          .bnd_dofs   interface partition, DOFs in the constrained numbering
+%          .blocks     [1 x n_iface] size of each block of bnd_dofs
+%          .rows       [1 x n_iface] rows of N belonging to each interface
+%          .labels     {1 x n_iface} set names
+%          .spec       the normalized interface specification
+%
+% See also FESTRUCTURE, TRANSIENTSOLVERODE, INTERFACE_REDUCTION.
 
     ifaces = normalize_interface_spec(ifaces);
     n_if   = numel(ifaces);
@@ -78,6 +107,10 @@ function [N, g, info] = contact_operator(Struct, ifaces)
         end
 
         % --- which DOFs of a node take part -------------------------------
+        % The normal is read in the frame of each node. Without local frames
+        % (Struct.set_contact_frames) that is the global frame for every node;
+        % with them, the first-axis-equals-normal frame turns even an oblique
+        % wall into a single DOF per node, so dofs = 'normal' applies to it.
         if ~any(strcmpi(s.dofs, {'normal', 'all'}))
             error('contact_operator:BadDofs', ...
                 'Interface ''%s'': dofs must be ''normal'' or ''all''.', s.set);

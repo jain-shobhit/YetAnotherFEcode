@@ -23,7 +23,18 @@ function [F_pen, K_eff, act, fa, cache] = contact_tangent(q, K, Nop, Nop_t, gap,
 %   cache  updated cache, to be passed back on the next call
 %
 % The force and the tangent come from ONE call to contact_solve, so they are
-% always the exact derivative of one another. 
+% always the exact derivative of one another. Deciding activity twice, once
+% for each, is what gives an integrator an inconsistent pair and makes the
+% Newton iteration stall on the step where a node enters the set.
+%
+% K_eff depends on the active set alone, for both contact laws, so the last one
+% is kept in the cache and reused while the set does not change - which is
+% most Newton iterations and most steps. With the compliance it is built from
+% the factor contact_solve has just used, instead of refactorising the same
+% matrix. Both are the same arithmetic on the same data as before, so the
+% result is bit-identical.
+%
+% See also CONTACT_SOLVE, CONTACT_FACTOR, TRANSIENTSOLVERODE, CONTACT_RESIDUAL.
 
     if nargin < 8 || isempty(cache), cache = contact_factor('new'); end
     n = size(K, 1);

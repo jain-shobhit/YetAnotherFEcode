@@ -88,6 +88,13 @@ classdef FeStructure < handle
         frame_index = []            % [n_nodes x 1] index into frame_R, 0 = no frame
         k_diag_ref  = []            % max(diag(Kc)) BEFORE the rotation, for the penalty scale
         Trot_c      = []            % Trot restricted to the free DOFs (cached)
+
+        % --- Basis cache (basis_cache) ---
+        % Normal modes of the constrained model and the file holding Rubin's
+        % attachment modes, computed once and reused by compute_eigenmodes,
+        % RomMC and RomRubin instead of calling eigs and Kc\F again. Empty
+        % means everything is computed as usual.
+        basis_cache = []
     end
 
     methods
@@ -584,10 +591,20 @@ classdef FeStructure < handle
                     'Model matrices are missing. Run build() first.');
             end
             Kc = obj.AssemblyObj.constrain_matrix(obj.K);
-            Mc = obj.AssemblyObj.constrain_matrix(obj.M);
-            [V0, om] = eigs(Kc, Mc, n_modes, 'SM');
-            [obj.frequencies, ind] = sort(sqrt(diag(om)) / (2*pi));
-            V0 = V0(:, ind);
+            c  = obj.basis_cache;
+            if ~isempty(c) && size(c.Phi, 1) == size(Kc, 1) && size(c.Phi, 2) >= n_modes
+                % Same eigenproblem, already solved: the cache holds the modes
+                % sorted and mass-normalised, and the normalisation below
+                % overrides the scaling anyway.
+                V0 = c.Phi(:, 1:n_modes);
+                obj.frequencies = sqrt(c.omega2(1:n_modes)) / (2*pi);
+                fprintf('--- Modes from the basis cache ---\n');
+            else
+                Mc = obj.AssemblyObj.constrain_matrix(obj.M);
+                [V0, om] = eigs(Kc, Mc, n_modes, 'SM');
+                [obj.frequencies, ind] = sort(sqrt(diag(om)) / (2*pi));
+                V0 = V0(:, ind);
+            end
             % Always stored in GLOBAL components, so plots and anything that
             % reads node positions see physical directions; the eigenvalues are
             % unaffected by the local frames (orthogonal change of DOFs).
@@ -728,148 +745,33 @@ classdef FeStructure < handle
         %  PLOTS
         % =================================================================
         function plot_node_sets(obj)
-    % PLOT_NODE_SETS Mesh con i nodi appartenenti a ciascun set.
-
-    if isempty(obj.set_labels)
-        error('FeStructure:NoSets', ...
-              'No node set to plot.');
-    end
-
-    figure('Name', 'Node sets', 'Color', 'w');
-
-    PlotMesh(obj.nodes, obj.plot_connectivity(), 0);
-    hold on;
-
-    mk = {'o','s','d','^','v','>','<','p'};
-
-    % Handle e label validi solamente per i set effettivamente disegnati
-    h = gobjects(0,1);
-    leg_labels = cell(0,1);
-
-    for i = 1:numel(obj.set_labels)
-
-        raw_label = obj.set_labels{i};
-        n = obj.node_sets.(raw_label);
-
-        % Ignora eventuali set vuoti
-        if isempty(n)
-            continue;
+            % PLOT_NODE_SETS Mesh with the nodes of each set marked.
+            % Immediate visual check that the sets are where they should be.
+            if isempty(obj.set_labels)
+                error('FeStructure:NoSets', 'No node set to plot.');
+            end
+            figure('Name','Node sets','Color','w');
+            PlotMesh(obj.nodes, obj.plot_connectivity(), 0);
+            hold on;
+            mk = {'o','s','d','^','v','>','<','p'};
+            h = gobjects(1, numel(obj.set_labels));
+            for i = 1:numel(obj.set_labels)
+                n = obj.node_sets.(obj.set_labels{i});
+                if isempty(n), continue; end
+                c = obj.nodes(n, :);
+                if obj.n_dim == 3
+                    h(i) = plot3(c(:,1), c(:,2), c(:,3), mk{mod(i-1,numel(mk))+1});
+                else
+                    h(i) = plot(c(:,1), c(:,2), mk{mod(i-1,numel(mk))+1});
+                end
+                set(h(i), 'MarkerSize', 7, 'LineWidth', 1.3, 'LineStyle', 'none', ...
+                    'DisplayName', sprintf('%s (%d)', obj.set_labels{i}, numel(n)));
+            end
+            legend(h(isgraphics(h)), 'Location', 'bestoutside');
+            title('Node sets'); axis equal; grid on;
+            if obj.n_dim == 3, view(3); end
         end
 
-        c = obj.nodes(n, :);
-        marker = mk{mod(i-1, numel(mk)) + 1};
-
-        % Crea il grafico e conserva l'handle restituito
-        if obj.n_dim == 3
-            hi = plot3(c(:,1), c(:,2), c(:,3), marker, ...
-                'MarkerSize', 7, ...
-                'LineWidth', 1.3, ...
-                'LineStyle', 'none');
-        else
-            hi = plot(c(:,1), c(:,2), marker, ...
-                'MarkerSize', 7, ...
-                'LineWidth', 1.3, ...
-                'LineStyle', 'none');
-        end
-
-        % Aggiunge solo handle validi
-        h(end+1,1) = hi;
-
-        % Formattazione dell'etichetta della legenda
-        %
-        % Esempi:
-        % stop_A_top -> stop A top
-        % stop_B_bot -> stop B bot
-        % stop_Atop  -> stop A top
-        %
-        token = regexp(raw_label, ...
-            '^stop_([A-Da-d])_?(top|bot)$', ...
-            'tokens', 'once');
-
-        if ~isempty(token)
-            legend_label = sprintf('stop %s %s', ...
-                upper(token{1}), lower(token{2}));
-        elseif strcmpi(raw_label, 'anchor')
-            legend_label = 'anchor';
-        else
-            % Comportamento generico per eventuali altri nomi
-            legend_label = strrep(raw_label, '_', ' ');
-        end
-
-        leg_labels{end+1,1} = sprintf('%s (%d)', ...
-            legend_label, numel(n));
-    end
-
-    % Crea la legenda solo se esistono elementi validi
-    if ~isempty(h)
-        lgd = legend(h, leg_labels, ...
-            'Location', 'bestoutside', ...
-            'Interpreter', 'none');
-
-        % Evita che nuovi plot vengano aggiunti automaticamente
-        lgd.AutoUpdate = 'off';
-    end
-
-    title('Contact Interfaces and Fixed nodes');
-    axis equal;
-    grid on;
-
-    if obj.n_dim == 3
-        view(3);
-    end
-end
-function plot_first_four_modes(obj, scale_factor)
-    % PLOT_FIRST_FOUR_MODES Plot dei primi quattro modi in una figura.
-
-    n_modes = 4;
-
-    if isempty(obj.mode_shapes) || size(obj.mode_shapes, 2) < n_modes
-        obj.compute_eigenmodes(n_modes);
-    end
-
-    if nargin < 2 || isempty(scale_factor)
-        scale_factor = 0.2 * ...
-            max(max(obj.nodes, [], 1) - min(obj.nodes, [], 1));
-    end
-
-    conn = obj.plot_connectivity();
-    nD = obj.MeshObj.nDOFPerNode;
-    cmap = jet(256);
-
-    figure('Name', 'Primi quattro modi', 'Color', 'w');
-
-    for mode_idx = 1:n_modes
-        ax = subplot(2, 2, mode_idx);
-
-        v = reshape(obj.mode_shapes(:, mode_idx), nD, []).';
-
-        PlotFieldonDeformedMesh(obj.nodes, conn, v, ...
-            'factor', scale_factor);
-
-        % Impostazioni applicate dopo PlotFieldonDeformedMesh
-        set(ax, 'Colormap', cmap);
-        clim(ax, [0 1]);
-
-        cb = colorbar(ax);
-        cb.Limits = [0 1];
-
-        title(ax, sprintf('Modo %d - %.4g Hz', ...
-            mode_idx, obj.frequencies(mode_idx)), ...
-            'FontWeight', 'bold');
-
-        axis(ax, 'equal');
-        grid(ax, 'on');
-
-        set(findobj(ax, '-property', 'Marker'), ...
-            'Marker', 'none');
-
-        if obj.n_dim == 3
-            view(ax, 3);
-        end
-    end
-
-    sgtitle('Primi quattro modi della struttura');
-end
         function plot_mode(obj, mode_idx, scale_factor)
             % PLOT_MODE Mode shape mode_idx over the undeformed mesh.
             if isempty(obj.mode_shapes)

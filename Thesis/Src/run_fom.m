@@ -2,6 +2,12 @@ function run_fom(Struct, contact, shock, cfg, run_dir)
 %RUN_FOM Reference full-order runs, one per quality factor and penalty.
 %
 %   RUN_FOM(Struct, contact, shock, cfg, run_dir)
+%
+% Also runs contact_activity on each result and stores it alongside: knowing
+% whether the contact is flat or on a corner is what decides whether a
+% reduction study is worth starting, so it should never be an afterthought.
+%
+% See also TRANSIENTSOLVERODE, CONTACT_ACTIVITY, EXTRACT_CONTACT_RESPONSE.
 
     fprintf('\n=========================================\n');
     fprintf('                 FOM\n');
@@ -10,32 +16,26 @@ function run_fom(Struct, contact, shock, cfg, run_dir)
     Mc = Struct.AssemblyObj.constrain_matrix(Struct.M);
     Kc = Struct.AssemblyObj.constrain_matrix(Struct.K);
     labels = fieldnames(contact.Interfaces)';
-    
-    % Damping definition
-    f_anchor = cfg.Q_freq(:)';
-    Q_pair   = cfg.array_QFactor(:);
-    
-    if numel(f_anchor) ~= 2
-        error('RUNFOM:BadQFreq', ...
-            'cfg.Q_freq must contain exactly two frequencies.');
-    end
-    
-    if numel(Q_pair) ~= 2
-        error('RUNFOM:BadQFactor', ...
-            'cfg.array_QFactor must contain one Q value for each anchor frequency.');
-    end
-    
-    Struct.compute_rayleigh_damping( ...
-        Q_pair(1), Q_pair(2), f_anchor);
-    
+
+    [Q_pairs, f_anchor] = damping_spec(cfg);
+    for i_Q = 1:size(Q_pairs, 2)
+        Q = Q_pairs(1, i_Q);            % also the tag carried by the file name
+        Struct.compute_rayleigh_damping(Q_pairs(1, i_Q), Q_pairs(2, i_Q), f_anchor);
         Cc = Struct.AssemblyObj.constrain_matrix(Struct.C);
-    
-    for k_mult = cfg.array_k_mult
-        k_contact = contact.k_base * k_mult;
-        fprintf('\n[FOM] Q = %d | k_mult = %g\n', Q, k_mult);
-    
-        tic;
-        integ = lower(cfg.integrator);
+
+        for k_mult = cfg.array_k_mult
+            k_contact = contact.k_base * k_mult;
+            fprintf('\n[FOM] Q = %d | k_mult = %g\n', Q, k_mult);
+
+            tic;
+            % Which integrator runs the FOM. The default is ode15s, so every
+            % earlier run stays reproducible; the second-order schemes trade
+            % error control for a factorisation on an n x n matrix instead of
+            % the 2n x 2n state-space one.
+            integ = 'ode15s';
+            if isfield(cfg, 'integrator') && ~isempty(cfg.integrator)
+                integ = lower(cfg.integrator);
+            end
             switch integ
                 case 'ode15s'
                     solver = TransientSolverOde(Mc, Kc, Cc);
@@ -48,6 +48,8 @@ function run_fom(Struct, contact, shock, cfg, run_dir)
                         'RelTol',          cfg.RelTolFOM, ...
                         'OutputTimes',     shock.t_out);
                 case {'newmark', 'genalpha'}
+                    h_int = cfg.dt;
+                    if isfield(cfg, 'h_int') && ~isempty(cfg.h_int), h_int = cfg.h_int; end
                     rho = 0.7;
                     if isfield(cfg, 'rho_inf') && ~isempty(cfg.rho_inf), rho = cfg.rho_inf; end
                     al = 0;
@@ -80,9 +82,22 @@ function run_fom(Struct, contact, shock, cfg, run_dir)
             % .pen equals max(normal - gap, 0), which is a check in itself.
             [y_contact, contact_force] = attach_contact_force(y_contact, contact, cf, t);
 
-        % SAVE FIRST, diagnose after.
+            % SAVE FIRST, diagnose after. A full-order run costs hours, and
+            % running the diagnostic before writing the file means any failure
+            % inside it throws that away. The activity is appended to the same
+            % file once it succeeds.
             Interfaces   = contact.Interfaces;
-        model        = 'FOM';
+            % The integrator changes the model, so it must change the file name
+            % too: without this a genalpha run and an ode15s run write the SAME
+            % file and the second silently overwrites the first, which is what
+            % the first end to end test did. ode15s keeps the bare name so every
+            % existing folder stays readable.
+            switch integ
+                case 'genalpha', model = 'FOMGA';
+                case 'newmark',  model = 'FOMNM';
+                otherwise,       model = 'FOM';
+            end
+            integrator = integ; %#ok<NASGU>
             n_modes      = size(Mc, 1);
             offline_time = 0;
             % The machine cpu_time was measured on. A reference timed on one
@@ -126,6 +141,7 @@ function run_fom(Struct, contact, shock, cfg, run_dir)
             end
         end
     end
+end
 
 % =====================================================================
 function s = fom_force_stride(cfg, h)

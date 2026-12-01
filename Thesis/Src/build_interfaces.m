@@ -21,7 +21,8 @@ function [contact, Interfaces] = build_interfaces(Struct, cfg)
 %   Interfaces       per-interface metadata for the post-processing: node IDs,
 %                    global DOF indices, nodal coordinates, wall normal and
 %                    per-node gaps
-
+%
+% See also CONTACT_OPERATOR, INTERFACE_REDUCTION, EXTRACT_CONTACT_RESPONSE.
 
     [N, gaps, cinfo] = contact_operator(Struct, cfg.interfaces);
 

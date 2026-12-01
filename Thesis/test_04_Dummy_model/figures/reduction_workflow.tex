@@ -1,0 +1,82 @@
+\documentclass[tikz,border=6pt]{standalone}
+\usepackage{amsmath,bm}
+\usetikzlibrary{arrows.meta,positioning}
+
+\begin{document}
+\begin{tikzpicture}[
+    font=\footnotesize,
+    >={Stealth[length=2.2mm]},
+    ing/.style={draw, fill=gray!18, align=center, text width=3.4cm,
+                minimum height=1.2cm, inner sep=3pt},
+    rom/.style={draw, thick, fill=white, align=center, text width=2.7cm,
+                minimum height=1.5cm, inner sep=3pt},
+    head/.style={font=\footnotesize\bfseries, align=center},
+    fromfom/.style={->, thick, dashed, gray!70!black},
+    arr/.style={->, thick},
+]
+
+% ---------------- FOM ----------------
+\node[draw, thick, fill=gray!35, align=center, text width=1.8cm,
+      minimum height=11.6cm] (fom) at (0,0) {\textbf{FOM}\\[2pt] $\mathbf M,\ \mathbf K$\\ unilateral contact};
+
+% ---------------- headers ----------------
+\node[head] at (4.6,5.7)  {Ingredients\\ (from FOM)};
+\node[head] at (9.8,5.7)  {Classical\\ ROM};
+\node[head] at (15.0,5.7) {Interface\\ reduction (IR)};
+\node[head] at (22.2,5.7) {Static\\ correction (SC)};
+
+% ---------------- ingredients ----------------
+\node[ing] (phii)  at (4.6, 4.5)  {Fixed-interface modes $\bm\Phi_i$};
+\node[ing] (psi)   at (4.6, 2.7)  {Constraint modes $\bm\Psi$};
+\node[ing] (guy)   at (4.6, 0)    {Guyan matrices $\mathbf K_G,\mathbf M_G$};
+\node[ing] (phif)  at (4.6,-2.7)  {Free-interface modes $\bm\Phi_f$};
+\node[ing] (ram)   at (4.6,-4.5)  {Residual attachment modes (RAM)};
+
+\foreach \n in {phii,psi,guy,phif,ram} {
+  \draw[fromfom] (fom.east |- \n.west) -- (\n.west);
+}
+
+% ---------------- classical ROMs ----------------
+\node[rom, minimum height=1.9cm] (cb) at (9.8, 3.6) {\textbf{CB}};
+\node[rom] (rm) at (9.8,-3.6)  {\textbf{RM}\ (Rubin)};
+\draw[arr] (phii.east) -- ++(0.5,0) |- ([yshift=0.3cm]cb.west);
+\draw[arr] (psi.east)  -- ++(0.5,0) |- ([yshift=-0.3cm]cb.west);
+\draw[arr] (phif.east) -- ++(0.5,0) |- ([yshift=0.3cm]rm.west);
+\draw[arr] (ram.east)  -- ++(0.5,0) |- ([yshift=-0.3cm]rm.west);
+
+% ---------------- CC modes (from the Guyan pencil) ----------------
+\node[ing, text width=2.7cm] (cc) at (9.8,0) {Characteristic constraint (CC) modes};
+\draw[arr] (guy) -- (cc);
+% Guyan matrices coincide with the boundary block of the CB reduced matrices,
+% but are obtained independently of CB (no CB needed to build RMIR)
+\draw[dotted, thick, <->] (guy.north east) -- ++(0.9,0) |- ([yshift=-0.8cm]cb.west)
+  node[pos=0.2, right, align=left, font=\scriptsize] {same as the CB\\ boundary block};
+
+% ---------------- interface reduction ----------------
+\node[rom] (cbir) at (15.0, 3.6)  {\textbf{CBIR}};
+\node[rom] (rmir) at (15.0,-3.6)  {\textbf{RMIR}};
+\draw[arr] (cb) -- (cbir.west |- cb.east);
+\draw[arr] (rm) -- (rmir.west |- rm.east);
+\draw[arr] (cc.east) -- (12.2,0) |- ([yshift=-0.4cm]cbir.west);
+\draw[arr] (cc.east) -- (12.2,0) |- ([yshift=0.4cm]rmir.west);
+
+% ---------------- static correction ----------------
+\node[ing, text width=2.0cm] (res) at (18.6,0) {Residual flexibility $\mathbf R_{res}$};
+\node[rom] (cbsc) at (22.2, 3.6)  {\textbf{CBIRSC}};
+\node[rom] (rmsc) at (22.2,-3.6)  {\textbf{RMIRSC}};
+\draw[arr] (cbir) -- (cbsc);
+\draw[arr] (rmir) -- (rmsc);
+\draw[arr] (res.east) -- (20.1,0) |- ([yshift=-0.4cm]cbsc.west);
+\draw[arr] (res.east) -- (20.1,0) |- ([yshift=0.4cm]rmsc.west);
+
+% R_res is computed from the Guyan matrices (route below the CC row)
+\draw[arr] (guy.south) -- (4.6,-1.5) -- (18.6,-1.5) -- (res.south);
+
+% ---------------- legend ----------------
+\draw[fromfom] (0,-7.3) -- (1.2,-7.3);
+\node[anchor=west] at (1.4,-7.3) {extracted from the FOM};
+\draw[arr] (7.0,-7.3) -- (8.2,-7.3);
+\node[anchor=west] at (8.4,-7.3) {used to build the next model};
+
+\end{tikzpicture}
+\end{document}
